@@ -41,24 +41,38 @@ t() { # t <nama> <hasil> <pola>
   if echo "$2" | grep -q "$3"; then ok "$1"; PASS=$((PASS+1));
   else err "$1 => $(echo "$2" | head -1)"; FAIL=$((FAIL+1)); fi
 }
+get_cert() { # $1 = SNI -> subject cert (retry 3x, haproxy baru restart bisa lambat)
+  local i R
+  for i in 1 2 3; do
+    R=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername "$1" </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)
+    [ -n "$R" ] && { echo "$R"; return; }
+    sleep 1
+  done
+  echo ""
+}
 run_tests() {
   step "Tes koneksi (loopback)"
   local R
-  R=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername sni-asal-asalan.com </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)
-  t "SNI bebas   -> cert Cloudflare" "$R" "CN = Cloudflare"
-  R=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername "$DOMAIN" </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)
+  R=$(get_cert sni-asal-asalan.com)
+  t "SNI bebas   -> cert Cloudflare" "$R" "CN *= *Cloudflare"
+  R=$(get_cert "$DOMAIN")
   t "SNI $DOMAIN -> cert domain" "$R" "$DOMAIN"
   # anti-pengurangan-fitur: semua SNI di crt-list harus dapat cert domain, BUKAN fallback
   local SNIS_TO_TEST sni
   SNIS_TO_TEST=$(awk '$1 ~ /\.pem$/ && $1 !~ /sni-fallback/ { for(i=2;i<=NF;i++) print $i }' /etc/nexusdev/ssl/crt-list.txt 2>/dev/null | grep -v '^\*' | sort -u)
   for sni in $SNIS_TO_TEST; do
     [ "$sni" = "$DOMAIN" ] && continue
-    R=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername "$sni" </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)
-    if echo "$R" | grep -q "CN = Cloudflare"; then
+    R=$(get_cert "$sni")
+    if echo "$R" | grep -qE "CN *= *Cloudflare"; then
       err "SNI $sni jatuh ke cert fallback (fitur berkurang!)"; FAIL=$((FAIL+1))
     else
       ok "SNI $sni -> cert domain"; PASS=$((PASS+1))
     fi
+  done
+  local vh
+  for vh in $VH_NAMES; do
+    R=$(timeout 8 curl -sk -H "Host: $vh" https://127.0.0.1/ -o /dev/null -w '%{http_code}' 2>/dev/null)
+    t "Vhost $vh tetap merespons" "$R" "^[12345]"
   done
   R=$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/443; head -c 16 <&3' 2>/dev/null)
   t "Raw SSH di 443" "$R" "SSH-2.0"
@@ -198,6 +212,25 @@ else
   fi
 fi
 
+# ---- pulihkan kondisi SETENGAH-JADI (deploy sebelumnya gagal) ----
+if grep -q "127.0.0.1:9443" "$NGX_CONF" 2>/dev/null && [ "$SNI_ACTIVE" = 0 ]; then
+  printf "  ${C_Y}[!]${C_0} Config backend tapi nexus-sni mati -> pulihkan config legacy dulu\n"
+  LEGACY=""
+  for C in $(ls -r /etc/nginx/conf.d/nexus.conf.bak-* 2>/dev/null) $(ls -rt /root/snifix-backup-*/nexus.conf 2>/dev/null); do
+    if grep -q "listen 443" "$C" 2>/dev/null && ! grep -q "client_ip" "$C" 2>/dev/null; then LEGACY="$C"; break; fi
+  done
+  [ -n "$LEGACY" ] || die "Config legacy bersih tidak ditemukan. Restore manual: cp /etc/nginx/conf.d/nexus.conf.bak-841 $NGX_CONF"
+  cp "$LEGACY" "$NGX_CONF"
+  cat > "$NGX_WS" <<'EOWS'
+proxy_http_version 1.1;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $up;
+proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $remote_addr; proxy_read_timeout 7d; proxy_send_timeout 7d; proxy_buffering off;
+EOWS
+  nginx -t >/dev/null 2>&1 && systemctl reload nginx
+  ok "Config legacy dipulihkan dari $LEGACY"
+fi
+
 # ============================================================
 step "2/8 Baca path & port xray dari config nginx lama"
 # ============================================================
@@ -269,6 +302,20 @@ ok "HTTP-UPG : tercakup di WS locations"
 ok "GRPC     : $(echo $GRPC_LOCS | tr ' ' ',')"
 ok "API      : $(echo $API_LOCS | tr ' ' ',')"
 
+# ---- vhost tambahan yang ikut listen 80/443 (misal hcapi.conf) ----
+VH_FILES=""; VH_NAMES=""
+for F in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do
+  [ -f "$F" ] || continue
+  [ "$F" = "$NGX_CONF" ] && continue
+  case "$F" in *.bak*|*.pre-*|*.sni) continue;; esac
+  grep -qE '^[[:space:]]*listen[[:space:]]+(80|443)[; ]' "$F" 2>/dev/null || continue
+  VH_FILES="$VH_FILES $F"
+  VH_NAMES="$VH_NAMES $(grep -h 'server_name' "$F" | sed 's/server_name//; s/;//' | tr ' ' '\n' | grep -vE '^$|^_' | sort -u | tr '\n' ' ')"
+done
+VH_FILES=$(echo $VH_FILES)
+VH_NAMES=$(echo $VH_NAMES | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+[ -n "$VH_FILES" ] && ok "Vhost lain :$VH_FILES (ikut dikonversi; SNI: $VH_NAMES)"
+
 # ============================================================
 step "3/8 Backup & siapkan direktori"
 # ============================================================
@@ -279,6 +326,7 @@ mkdir -p "$BK" /etc/nexusdev/haproxy
 [ -f "$NGX_WS" ]   && cp "$NGX_WS"   "$BK/nexus_ws"
 [ -f /etc/nexusdev/haproxy.conf ] && cp /etc/nexusdev/haproxy.conf "$BK/haproxy.conf"
 [ -f /etc/nexusdev/ssl/crt-list.txt ] && cp /etc/nexusdev/ssl/crt-list.txt "$BK/crt-list.txt"
+for F in $VH_FILES; do cp "$F" "$BK/vhost-$(basename "$F")"; done
 ok "Backup: $BK"
 
 # ============================================================
@@ -319,7 +367,7 @@ OLD_SNIS=$(awk '$1 ~ /\.pem$/ && $1 !~ /sni-fallback/ { for(i=2;i<=NF;i++) print
 # sumber cadangan: semua backup conf nginx (config asli SC mungkin cuma ada di backup paling tua)
 BK_SNIS=$(cat /root/nexus-sni-backup-*/nexus.conf /root/snifix-backup-*/nexus.conf 2>/dev/null | grep -h "server_name" | sed 's/server_name//; s/;//' | tr ' ' '\n' | grep -vE '^$|^_' | sort -u | tr '\n' ' ')
 NSDOM=$(cat /etc/nexusdev/slowdns/ns 2>/dev/null | awk '{print $1}' | head -1)
-EXTRA_SNIS=$(echo "$EXTRA_SNIS $OLD_SNIS $BK_SNIS $NSDOM" | tr ' ' '\n' | grep -vE '^$|^_' | grep -vxF "$DOMAIN" | sort -u | tr '\n' ' ')
+EXTRA_SNIS=$(echo "$EXTRA_SNIS $OLD_SNIS $BK_SNIS $NSDOM $VH_NAMES" | tr ' ' '\n' | grep -vE '^$|^_' | grep -vxF "$DOMAIN" | sort -u | tr '\n' ' ')
 
 cat > "$SSL/crt-list.txt" <<SNIEOF
 # Default (SNI bebas / tanpa SNI): fake Cloudflare cert
@@ -416,7 +464,7 @@ map $http_upgrade $up { default upgrade; '' close; }
 
 # ---------- http/1.1 dari HAProxy ----------
 server {
-  listen 127.0.0.1:9443 proxy_protocol;
+  listen 127.0.0.1:9443 proxy_protocol default_server;
   server_name _;
   root /var/www/html;
   set_real_ip_from 127.0.0.1;
@@ -440,7 +488,7 @@ cat <<'MID'
 
 # ---------- http/2 (h2c) dari HAProxy: grpc + api ----------
 server {
-  listen 127.0.0.1:9444 http2 proxy_protocol;
+  listen 127.0.0.1:9444 http2 proxy_protocol default_server;
   server_name _;
   root /var/www/html;
   set_real_ip_from 127.0.0.1;
@@ -615,6 +663,24 @@ systemctl daemon-reload
 ok "Unit systemd nexus-sni siap"
 
 # ============================================================
+# ---- konversi vhost tambahan ke backend :9443/:9444 (TLS berakhir di HAProxy) ----
+for F in $VH_FILES; do
+  python3 - "$F" <<'PYVH'
+import re, sys
+p = sys.argv[1]
+src = open(p).read()
+m = re.search(r'server_name\s+([^;]+);', src)
+names = m.group(1).strip() if m else '_'
+locs = re.findall(r'(\s*location\s[^\n]*\{(?:[^{}]|\{[^{}]*\})*\})', src, re.S)
+body = '\n'.join(locs) if locs else '    location / { return 404; }\n'
+out = []
+for listen in ('listen 127.0.0.1:9443 proxy_protocol;', 'listen 127.0.0.1:9444 http2 proxy_protocol;'):
+    out.append('server {\n    ' + listen + '\n    server_name ' + names + ';\n' + body + '\n}\n')
+open(p, 'w').write('\n'.join(out))
+PYVH
+  ok "Vhost $(basename "$F") -> backend 9443/9444 (fitur tetap)"
+done
+
 step "7/8 Validasi config"
 # ============================================================
 haproxy -c -f /etc/nexusdev/haproxy.conf >/dev/null 2>&1 || die "haproxy -c GAGAL — live belum disentuh, tidak ada perubahan."
@@ -648,6 +714,9 @@ rollback() {
   err "Cutover gagal — ROLLBACK otomatis"
   cp "$BK/nexus.conf.pre-cutover" "$NGX_CONF"
   cp "$BK/nexus_ws.pre-cutover" "$NGX_WS" 2>/dev/null
+  for F in $VH_FILES; do
+    [ -f "$BK/vhost-$(basename "$F")" ] && cp "$BK/vhost-$(basename "$F")" "$F"
+  done
   nginx -t >/dev/null 2>&1 && systemctl reload nginx
   systemctl disable --now nexus-sni >/dev/null 2>&1
   err "Kondisi dikembalikan ke sebelum fix. Cek log: journalctl -u nexus-sni -u nginx --no-pager -n 50"
@@ -666,6 +735,7 @@ for i in 1 2 3; do
 done
 [ "$started" = 1 ] || rollback
 ok "nexus-sni (HAProxy) pegang 10 port edge: 443 80 8080 8443 8880 2202 2052 2053 2082 2083"
+sleep 1   # haproxy warmup sebelum tes pertama
 
 rm -f "$NGX_CONF.sni" "$NGX_WS.sni"
 
