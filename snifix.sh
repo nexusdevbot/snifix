@@ -124,6 +124,11 @@ step "1/8 Deteksi lingkungan"
 command -v nginx  >/dev/null || die "nginx tidak ditemukan."
 command -v python3 >/dev/null || die "python3 tidak ditemukan."
 
+# ---- guard: hanya SC NEXUSTUNELL standar yang didukung ----
+[ -f /usr/local/bin/nexus-ws ] || die "nexus-ws tidak ada — varian SC ini belum didukung (panel/API custom?). TIDAK ADA perubahan."
+[ -d /usr/local/etc/xray ] || command -v xray >/dev/null 2>&1 || die "xray tidak ditemukan — dibatalkan, TIDAK ADA perubahan."
+ss -H -tlnp 2>/dev/null | grep -q dropbear || die "dropbear tidak listen — dibatalkan, TIDAK ADA perubahan."
+
 NGX_CONF=/etc/nginx/conf.d/nexus.conf
 NGX_WS=/etc/nginx/nexus_ws
 [ -f "$NGX_CONF" ] || die "Config nginx SC tidak ditemukan: $NGX_CONF"
@@ -692,7 +697,6 @@ if [ "$FAIL" = 0 ]; then
   exit 0
 else
   printf "${C_R}  $PASS tes lulus, $FAIL GAGAL.${C_0}\n"
-  echo "  Cek: journalctl -u nexus-sni -u nginx --no-pager -n 50"
-  echo "  Rollback: bash snifix.sh --restore   (backup: $BK)"
-  exit 1
+  printf "  Deploy menghasilkan tes gagal -> ROLLBACK OTOMATIS (box tidak ditinggal rusak)\n"
+  rollback
 fi
