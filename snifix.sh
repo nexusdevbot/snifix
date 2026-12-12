@@ -364,7 +364,9 @@ API_PORT=$(echo "$API_LOCS" | awk '{print $1}' | cut -d'|' -f3)
 [ -n "$API_PORT" ] || API_PORT=10020
 ok "API panel : :$API_PORT"
 
-cat > "$NGX_CONF.sni" <<'NGXEOF'
+# ---- tulis config nginx secara bertahap (tanpa sed: block multi-baris) ----
+{
+cat <<'HDR'
 # ============================================================
 #  NEXUSTUNELL — nginx backend (dibelakang nexus-sni/HAProxy)
 #  127.0.0.1:9443 = http/1.1 (ws, httpupgrade, ssh-ws, api, panel)
@@ -390,7 +392,10 @@ server {
   real_ip_header proxy_protocol;
 
   location ^~ /.well-known/acme-challenge/ { root /var/www/html; default_type text/plain; }
-@API_BLOCK@@WS_BLOCK@
+HDR
+printf '%s\n' "$API_BLOCK"
+printf '%s\n' "$WS_BLOCK"
+cat <<'MID'
   location = / {
     if ($http_upgrade = "") { proxy_pass http://127.0.0.1:@API_PORT@; }
     proxy_pass http://127.0.0.1:@SSHWS_PORT@; include /etc/nginx/nexus_ws;
@@ -410,12 +415,21 @@ server {
   set_real_ip_from 127.0.0.1;
   real_ip_header proxy_protocol;
 
-@API_BLOCK@@WS_BLOCK@@GRPC_BLOCK@
+MID
+printf '%s\n' "$API_BLOCK"
+printf '%s\n' "$WS_BLOCK"
+printf '%s\n' "$GRPC_BLOCK"
+cat <<'FTR'
   location = / { proxy_pass http://127.0.0.1:@API_PORT@; }
   location /  { default_type text/plain; return 200 "NEXUSTUNELL Server OK\n"; }
 }
-NGXEOF
-sed -i "s|@API_BLOCK@|$API_BLOCK|g; s|@WS_BLOCK@|$WS_BLOCK|g; s|@GRPC_BLOCK@|$GRPC_BLOCK|g; s|@SSHWS_PORT@|$SSHWS_PORT|g; s|@API_PORT@|$API_PORT|g" "$NGX_CONF.sni"
+FTR
+} > "$NGX_CONF.sni"
+# substitusi port (single-line, aman utk sed)
+sed -i "s|@SSHWS_PORT@|$SSHWS_PORT|g; s|@API_PORT@|$API_PORT|g" "$NGX_CONF.sni"
+if grep -qE '@API_BLOCK@|@WS_BLOCK@|@GRPC_BLOCK@|@SSHWS_PORT@|@API_PORT@' "$NGX_CONF.sni"; then
+  die "Generate config nginx GAGAL (placeholder tersisa) — dibatalkan, live aman."
+fi
 ok "nginx backend config -> $NGX_CONF.sni"
 
 cat > "$NGX_WS.sni" <<'WSEOF'
@@ -428,7 +442,17 @@ ok "include nexus_ws -> $NGX_WS.sni"
 if ! command -v haproxy >/dev/null; then
   printf "  .. memasang haproxy "
   export DEBIAN_FRONTEND=noninteractive
-  apt-get install -y -qq haproxy >/dev/null 2>&1 || die "apt-get install haproxy gagal."
+  APTLOG=/tmp/snifix-apt.log
+  if ! apt-get -o DPkg::Lock::Timeout=120 install -y -qq haproxy >"$APTLOG" 2>&1; then
+    # VPS baru: index apt belum ada -> update dulu lalu ulang
+    apt-get update -qq >>"$APTLOG" 2>&1 || true
+    if ! apt-get -o DPkg::Lock::Timeout=120 install -y -qq haproxy >>"$APTLOG" 2>&1; then
+      echo
+      err "apt-get install haproxy gagal (log: $APTLOG):"
+      tail -n 4 "$APTLOG" | sed 's/^/      /'
+      die "Perbaiki apt di VPS ini (apt-get update manual), lalu jalankan ulang snifix."
+    fi
+  fi
   echo "OK"
 fi
 systemctl disable --now haproxy >/dev/null 2>&1
