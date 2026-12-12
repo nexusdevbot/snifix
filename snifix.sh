@@ -58,8 +58,16 @@ ctx = ssl.create_default_context(); ctx.check_hostname=False; ctx.verify_mode=ss
 s = socket.create_connection(('127.0.0.1',443),timeout=8)
 w = ctx.wrap_socket(s, server_hostname='tes-sni-bebas.com')
 w.sendall(b'GET /ssh HTTP/1.1\r\nHost: tes\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
-time.sleep(0.8)
-print(w.recv(250).decode('latin1'))
+w.settimeout(4)
+buf = b''
+try:
+    while b'SSH-' not in buf and len(buf) < 4096:
+        d = w.recv(1024)
+        if not d: break
+        buf += d
+except Exception:
+    pass
+print(buf.decode('latin1'))
 PYT
 )
   t "WS SSH via TLS SNI bebas -> 101" "$R" "101 Switching Protocols"
@@ -68,8 +76,16 @@ PYT
 import socket, time
 s = socket.create_connection(('127.0.0.1',8080),timeout=8)
 s.sendall(b'GET /ssh HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
-time.sleep(0.8)
-print(s.recv(250).decode('latin1'))
+s.settimeout(4)
+buf = b''
+try:
+    while b'SSH-' not in buf and len(buf) < 4096:
+        d = s.recv(1024)
+        if not d: break
+        buf += d
+except Exception:
+    pass
+print(buf.decode('latin1'))
 PYT
 )
   t "WS SSH plain :8080 -> 101" "$R" "101 Switching Protocols"
