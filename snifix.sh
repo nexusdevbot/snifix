@@ -67,7 +67,7 @@ try:
         buf += d
 except Exception:
     pass
-print(buf.decode('latin1'))
+print(buf.decode('latin1').replace('\x00',''))
 PYT
 )
   t "WS SSH via TLS SNI bebas -> 101" "$R" "101 Switching Protocols"
@@ -85,7 +85,7 @@ try:
         buf += d
 except Exception:
     pass
-print(buf.decode('latin1'))
+print(buf.decode('latin1').replace('\x00',''))
 PYT
 )
   t "WS SSH plain :8080 -> 101" "$R" "101 Switching Protocols"
