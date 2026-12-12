@@ -307,12 +307,14 @@ if [ "$LE_OK" = 0 ]; then
   cat "$SSL/sni-selfsigned.crt" "$SSL/sni-selfsigned.key" > "$SSL/haproxy-server.pem"
 fi
 
-# SNI tambahan: semua server_name dari config lama + SNI crt-list lama + domain slowdns
+# SNI tambahan: server_name config lama + SNI crt-list lama + SEMUA backup conf + domain slowdns
 EXTRA_SNIS=$(grep -h "server_name" "$BK/nexus.conf" 2>/dev/null | sed 's/server_name//; s/;//' | tr ' ' '\n' | grep -vE '^$|^_' | sort -u | tr '\n' ' ')
 # PERTAHANKAN SNI dari crt-list lama — re-deploy TIDAK BOLEH menghilangkan domain yang sudah jalan
 OLD_SNIS=$(awk '$1 ~ /\.pem$/ && $1 !~ /sni-fallback/ { for(i=2;i<=NF;i++) print $i }' "$SSL/crt-list.txt" 2>/dev/null | sort -u | tr '\n' ' ')
+# sumber cadangan: semua backup conf nginx (config asli SC mungkin cuma ada di backup paling tua)
+BK_SNIS=$(cat /root/nexus-sni-backup-*/nexus.conf /root/snifix-backup-*/nexus.conf 2>/dev/null | grep -h "server_name" | sed 's/server_name//; s/;//' | tr ' ' '\n' | grep -vE '^$|^_' | sort -u | tr '\n' ' ')
 NSDOM=$(cat /etc/nexusdev/slowdns/ns 2>/dev/null | awk '{print $1}' | head -1)
-EXTRA_SNIS=$(echo "$EXTRA_SNIS $OLD_SNIS $NSDOM" | tr ' ' '\n' | grep -vE '^$|^_' | sort -u | tr '\n' ' ')
+EXTRA_SNIS=$(echo "$EXTRA_SNIS $OLD_SNIS $BK_SNIS $NSDOM" | tr ' ' '\n' | grep -vE '^$|^_' | grep -vxF "$DOMAIN" | sort -u | tr '\n' ' ')
 
 cat > "$SSL/crt-list.txt" <<SNIEOF
 # Default (SNI bebas / tanpa SNI): fake Cloudflare cert
