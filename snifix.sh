@@ -41,6 +41,7 @@ t() { # t <nama> <hasil> <pola>
   if echo "$2" | grep -q "$3"; then ok "$1"; PASS=$((PASS+1));
   else err "$1 => $(echo "$2" | head -1)"; FAIL=$((FAIL+1)); fi
 }
+VH_FILES=""; VH_NAMES=""   # vhost tambahan (deteksi step 2; verify-only sengaja kosong)
 get_cert() { # $1 = SNI -> subject cert (retry 3x, haproxy baru restart bisa lambat)
   local i R
   for i in 1 2 3; do
