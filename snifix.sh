@@ -48,6 +48,18 @@ run_tests() {
   t "SNI bebas   -> cert Cloudflare" "$R" "CN = Cloudflare"
   R=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername "$DOMAIN" </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)
   t "SNI $DOMAIN -> cert domain" "$R" "$DOMAIN"
+  # anti-pengurangan-fitur: semua SNI di crt-list harus dapat cert domain, BUKAN fallback
+  local SNIS_TO_TEST sni
+  SNIS_TO_TEST=$(awk '$1 ~ /\.pem$/ && $1 !~ /sni-fallback/ { for(i=2;i<=NF;i++) print $i }' /etc/nexusdev/ssl/crt-list.txt 2>/dev/null | grep -v '^\*' | sort -u)
+  for sni in $SNIS_TO_TEST; do
+    [ "$sni" = "$DOMAIN" ] && continue
+    R=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername "$sni" </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null)
+    if echo "$R" | grep -q "CN = Cloudflare"; then
+      err "SNI $sni jatuh ke cert fallback (fitur berkurang!)"; FAIL=$((FAIL+1))
+    else
+      ok "SNI $sni -> cert domain"; PASS=$((PASS+1))
+    fi
+  done
   R=$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/443; head -c 16 <&3' 2>/dev/null)
   t "Raw SSH di 443" "$R" "SSH-2.0"
   R=$(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080; head -c 16 <&3' 2>/dev/null)
@@ -295,10 +307,12 @@ if [ "$LE_OK" = 0 ]; then
   cat "$SSL/sni-selfsigned.crt" "$SSL/sni-selfsigned.key" > "$SSL/haproxy-server.pem"
 fi
 
-# SNI tambahan: semua server_name dari config lama + domain slowdns
-EXTRA_SNIS=$(grep -h "server_name" "$BK/nexus.conf" 2>/dev/null | sed 's/server_name//; s/;//' | tr ' ' '\n' | grep -vE '^$|^_|^\*' | sort -u | tr '\n' ' ')
+# SNI tambahan: semua server_name dari config lama + SNI crt-list lama + domain slowdns
+EXTRA_SNIS=$(grep -h "server_name" "$BK/nexus.conf" 2>/dev/null | sed 's/server_name//; s/;//' | tr ' ' '\n' | grep -vE '^$|^_' | sort -u | tr '\n' ' ')
+# PERTAHANKAN SNI dari crt-list lama — re-deploy TIDAK BOLEH menghilangkan domain yang sudah jalan
+OLD_SNIS=$(awk '$1 ~ /\.pem$/ && $1 !~ /sni-fallback/ { for(i=2;i<=NF;i++) print $i }' "$SSL/crt-list.txt" 2>/dev/null | sort -u | tr '\n' ' ')
 NSDOM=$(cat /etc/nexusdev/slowdns/ns 2>/dev/null | awk '{print $1}' | head -1)
-[ -n "$NSDOM" ] && EXTRA_SNIS="$EXTRA_SNIS $NSDOM"
+EXTRA_SNIS=$(echo "$EXTRA_SNIS $OLD_SNIS $NSDOM" | tr ' ' '\n' | grep -vE '^$|^_' | sort -u | tr '\n' ' ')
 
 cat > "$SSL/crt-list.txt" <<SNIEOF
 # Default (SNI bebas / tanpa SNI): fake Cloudflare cert
