@@ -192,7 +192,9 @@ try:
     src = open(sys.argv[1]).read()
 except Exception:
     src = ""
-ws, grpc, api, sshws = [], [], [], "10015"
+ws, grpc, api = [], [], []
+seen_ws, seen_grpc, seen_api = set(), set(), set()
+sshws = None
 for line in src.splitlines():
     line = line.strip()
     m = re.match(r'location\s+(=|~\*|~|\^~)?\s*(\S+)\s*\{(.*)$', line)
@@ -201,22 +203,30 @@ for line in src.splitlines():
     mod, path, body = m.groups()
     mod = mod or ''
     if path == '/':
-        mp = re.search(r'proxy_pass\s+http://127\.0\.0\.1:(\d+)', body)
-        if mp:
-            sshws = mp.group(1)
+        # port SSH-WS = proxy_pass TERAKHIR di location / yang include nexus_ws
+        # (block 9443 punya if->API + proxy_pass sshws; block 9444 tanpa nexus_ws di-skip)
+        if 'include /etc/nginx/nexus_ws' in body:
+            ports = re.findall(r'proxy_pass\s+http://127\.0\.0\.1:(\d+)', body)
+            if ports:
+                sshws = ports[-1]
         continue
     if 'include /etc/nginx/nexus_ws' in body:
         mp = re.search(r'proxy_pass\s+http://127\.0\.0\.1:(\d+)', body)
-        if mp:
+        if mp and (mod, path) not in seen_ws:
+            seen_ws.add((mod, path))
             ws.append((mod, path, mp.group(1)))
     elif 'grpc_pass' in body:
         mg = re.search(r'grpc_pass\s+grpc://127\.0\.0\.1:(\d+)', body)
-        if mg:
+        if mg and (mod, path) not in seen_grpc:
+            seen_grpc.add((mod, path))
             grpc.append((mod, path, mg.group(1)))
     else:
         mp = re.search(r'proxy_pass\s+http://127\.0\.0\.1:(\d+)', body)
-        if mp:
+        if mp and (mod, path) not in seen_api:
+            seen_api.add((mod, path))
             api.append((mod, path, mp.group(1)))
+if sshws is None:
+    sshws = "10015"
 print("WS " + " ".join("%s|%s|%s" % x for x in ws))
 print("GRPC " + " ".join("%s|%s|%s" % x for x in grpc))
 print("API " + " ".join("%s|%s|%s" % x for x in api))
